@@ -1,0 +1,25 @@
+deployment_config:
+  host: http://localhost:8080
+  env: live
+  allow_origins:
+    - http://localhost:3000
+    - http://localhost:3001
+  allow_headers:
+    - Origin
+    - Content-Length
+    - Content-Type
+    - Access-Control-Allow-Origin
+    - Access-Control-Allow-Headers
+    - Access-Control-Allow-Credentials
+    - session-id
+    - username
+    - email
+    - password
+    - locale
+
+database_config:
+  host: localhost
+  port: "3306"
+  user: user
+  password: password
+  database_name: storee
