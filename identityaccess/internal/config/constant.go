@@ -1,5 +1,8 @@
 package config
 
 const (
-	UserTable = "user_tabl"
+	UserTable         = "users"
+	OutboxTable       = "outbox"
+	UserSearchIndex   = "users"
+	OutboxPollBatchSize = 100
 )

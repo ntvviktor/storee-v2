@@ -1,13 +1,17 @@
-package cmd
+package main
 
 import (
 	"database/sql"
 	"log"
 	"time"
 
+	"github.com/elastic/go-elasticsearch/v8"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"storee.com/e-commerce/internal/adapter/rest/router"
+	"storee.com/e-commerce/internal/application"
 	"storee.com/e-commerce/internal/config"
+	esClient "storee.com/e-commerce/internal/pkg/elasticsearch"
 	"storee.com/e-commerce/internal/pkg/mysql"
 )
 
@@ -15,15 +19,19 @@ type (
 	System interface {
 		Config() *config.AppConfig
 		Db() *sql.DB
+		ElasticsearchClient() *elasticsearch.Client
+		OutboxProcessor() *application.OutboxProcessor
 		Router() *gin.Engine
 		RootRouteGroup() *gin.RouterGroup
 	}
 
 	system struct {
-		cfg            *config.AppConfig
-		db             *sql.DB
-		router         *gin.Engine
-		rootRouteGroup *gin.RouterGroup
+		cfg             *config.AppConfig
+		db              *sql.DB
+		esClient        *elasticsearch.Client
+		outboxProcessor *application.OutboxProcessor
+		router          *gin.Engine
+		rootRouteGroup  *gin.RouterGroup
 	}
 )
 
@@ -32,31 +40,31 @@ func NewSystem(cfg *config.AppConfig) (System, error) {
 	if err != nil {
 		log.Fatal("error init database system")
 	}
-
-	// init router
-	router := gin.Default()
-
-	// init cors
-	router.Use(cors.New(cors.Config{
-		AllowAllOrigins: false,
-		AllowOrigins:    cfg.DeploymentConfig.AllowOrigins,
-		AllowMethods:    []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"},
-		AllowHeaders:    cfg.DeploymentConfig.AllowHeaders,
-		MaxAge:          12 * time.Hour,
-
-		//! This will fix 'Access-Control-Allow-Credentials' header in the response is ' ' which must be 'true' when the request's credentials mode is 'include'
+	es, err := esClient.NewElasticsearchClient(cfg.ElasticsearchConfig)
+	if err != nil {
+		log.Fatal("error init elasticsearch client")
+	}
+	ginRouter := gin.Default()
+	ginRouter.Use(cors.New(cors.Config{
+		AllowAllOrigins:  false,
+		AllowOrigins:     cfg.DeploymentConfig.AllowOrigins,
+		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"},
+		AllowHeaders:     cfg.DeploymentConfig.AllowHeaders,
+		MaxAge:           12 * time.Hour,
 		AllowCredentials: true,
 	}))
 
-	rootRouteGroup := router.Group("/v1")
+	rootRouteGroup := ginRouter.Group("/v1")
 
-	// router.RegisterRouter(r)
+	outboxProcessor := router.SetupRoutes(rootRouteGroup, db, es, cfg)
 
 	return &system{
-		cfg:            cfg,
-		db:             db,
-		router:         router,
-		rootRouteGroup: rootRouteGroup,
+		cfg:             cfg,
+		db:              db,
+		esClient:        es,
+		outboxProcessor: outboxProcessor,
+		router:          ginRouter,
+		rootRouteGroup:  rootRouteGroup,
 	}, nil
 }
 
@@ -66,6 +74,14 @@ func (s *system) Config() *config.AppConfig {
 
 func (s *system) Db() *sql.DB {
 	return s.db
+}
+
+func (s *system) ElasticsearchClient() *elasticsearch.Client {
+	return s.esClient
+}
+
+func (s *system) OutboxProcessor() *application.OutboxProcessor {
+	return s.outboxProcessor
 }
 
 func (s *system) Router() *gin.Engine {

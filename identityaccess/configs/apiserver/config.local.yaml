@@ -20,6 +20,19 @@ deployment_config:
 database_config:
   host: localhost
   port: "3306"
-  user: user
+  user: storee
   password: password
   database_name: storee
+
+elasticsearch_config:
+  addresses:
+    - http://localhost:9200
+  username: elastic
+  password: elastic
+  vendor_index: "weddi-index"
+  cert_fingerprint: ""
+
+outbox_config:
+  enabled: true
+  poll_interval: 5s
+  batch_size: 100

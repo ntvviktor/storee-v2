@@ -1,46 +1,70 @@
-package service
+package application
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 
+	log "github.com/sirupsen/logrus"
 	"storee.com/e-commerce/internal/domain/model/common"
 	"storee.com/e-commerce/internal/domain/model/identity"
+	"storee.com/e-commerce/internal/pkg/database"
 )
 
+type AuthenticationService interface {
+	RegisterUser(ctx context.Context, command *identity.UserRegister) (string, error)
+	AuthenticateUser(ctx context.Context, username string, password string) (*identity.User, error)
+}
+
 type authenticationService struct {
-	userRepository    identity.UserRepository
-	encryptionService identity.EncryptionService
+	userRepository       identity.UserRepository
+	userSearchRepository identity.UserSearchRepository
+	outboxRepository     identity.OutboxRepository
+	encryptionService    identity.EncryptionService
+	db                   database.DatabaseWithBeginTx
 }
 
 func NewAuthenticationService(
 	userRepository identity.UserRepository,
+	userSearchRepository identity.UserSearchRepository,
+	outboxRepository identity.OutboxRepository,
 	encryptionService identity.EncryptionService,
-) *authenticationService {
+	db database.DatabaseWithBeginTx,
+) AuthenticationService {
 	return &authenticationService{
-		userRepository:    userRepository,
-		encryptionService: encryptionService,
+		userRepository:       userRepository,
+		userSearchRepository: userSearchRepository,
+		outboxRepository:     outboxRepository,
+		encryptionService:    encryptionService,
+		db:                   db,
 	}
 }
 
 func (as *authenticationService) RegisterUser(ctx context.Context, command *identity.UserRegister) (string, error) {
 	if err := as.validateRegistrationCommand(command); err != nil {
-		return "", nil
+		return "", err
 	}
 
-	existingUser, err := as.userRepository.GetUserByUsername(ctx, command.Username)
+	// Step 1: Check if user exists in Elasticsearch (fast lookup)
+	exists, err := as.userSearchRepository.UserExists(ctx, command.Username)
 	if err != nil {
-		return "", fmt.Errorf("failed to check existing user: %w", err)
-	}
-	if existingUser != "" {
-		return "", nil
+		log.Warnf("failed to check user existence in Elasticsearch: %v, falling back to MySQL", err)
+		existingUser, err := as.userRepository.GetUserByUsername(ctx, command.Username)
+		if err != nil {
+			return "", fmt.Errorf("failed to check existing user: %w", err)
+		}
+		if existingUser != "" {
+			return "", common.ErrUserAlreadyExists
+		}
+	} else if exists {
+		return "", common.ErrUserAlreadyExists
 	}
 
+	// Step 2: Prepare user entity
 	encryptedPassword := as.encryptionService.EncryptPassword(command.Password)
-
 	managed := identity.NewManaged(true, nil, nil)
 	userInfo := identity.UserInfo{
 		Name: identity.FullName{
@@ -50,13 +74,60 @@ func (as *authenticationService) RegisterUser(ctx context.Context, command *iden
 		Email:       command.Email,
 		PhoneNumber: command.PhoneNumber,
 	}
-
 	user := identity.NewUser(command.Username, encryptedPassword, userInfo, managed)
-	userId, err := as.userRepository.CreateUser(ctx, user)
+
+	// Step 3: Begin transaction - atomic write to MySQL + outbox
+	tx, err := as.db.Begin()
 	if err != nil {
+		return "", fmt.Errorf("failed to begin transaction: %w", err)
+	}
+
+	var userId string
+	defer func() {
+		if p := recover(); p != nil {
+			_ = tx.Rollback()
+			panic(p)
+		}
+	}()
+
+	// Step 4: Create user in MySQL (within transaction)
+	userId, err = as.userRepository.CreateUserWithTx(ctx, tx, user)
+	if err != nil {
+		_ = tx.Rollback()
 		return "", fmt.Errorf("failed to create user: %w", err)
 	}
 
+	// Step 5: Create domain event payload
+	eventPayload := map[string]interface{}{
+		"user_id":      userId,
+		"username":     user.Username,
+		"email":        user.UserInfo.Email,
+		"first_name":   user.UserInfo.Name.FirstName,
+		"last_name":    user.UserInfo.Name.LastName,
+		"phone_number": user.UserInfo.PhoneNumber,
+		"enabled":      user.Managed.Enabled,
+	}
+
+	payloadBytes, err := json.Marshal(eventPayload)
+	if err != nil {
+		_ = tx.Rollback()
+		return "", fmt.Errorf("failed to marshal event payload: %w", err)
+	}
+
+	// Step 6: Save event to outbox (within same transaction)
+	event := identity.NewUserCreatedEvent(userId, string(payloadBytes))
+	err = as.outboxRepository.SaveEvent(ctx, tx, event)
+	if err != nil {
+		_ = tx.Rollback()
+		return "", fmt.Errorf("failed to save event to outbox: %w", err)
+	}
+
+	// Step 7: Commit transaction - both user and event are committed atomically
+	if err = tx.Commit(); err != nil {
+		return "", fmt.Errorf("failed to commit transaction: %w", err)
+	}
+
+	log.Infof("successfully registered user: user_id=%s, username=%s", userId, command.Username)
 	return userId, nil
 }
 
